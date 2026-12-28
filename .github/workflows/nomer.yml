@@ -1,0 +1,37 @@
+name: NomerBot
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nomerbot
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Install
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python3 -m venv /tmp/plates
+          /tmp/plates/bin/pip install playwright cryptography
+          /tmp/plates/bin/playwright install --with-deps chromium
+
+      - name: Check
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          PAIR_CODE: ${{ secrets.PAIR_CODE }}
+          BOT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: /tmp/plates/bin/python nomerbot.py
