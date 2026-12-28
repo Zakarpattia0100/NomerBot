@@ -187,7 +187,7 @@ def initial(owner):
 def info(s):
     return ("🟢 Пошук увімкнено" if s["on"] else "⏸ Пошук на паузі")+(
         "\nЗакарпатська область • усі ТСЦ\n"+s["kind"]+"\n"+"  ".join(s["numbers"])+
-        "\nКоманди обробляються за розкладом, орієнтовно кожні 15 хв."+
+        "\nПеревірка за розкладом • приблизно кожні 15 хв. Сповіщення лише про нові номери."+
         ("\n⚠️ Остання спроба перевірки не вдалася." if s["error"] else ""))
 
 def handle(s,t):
@@ -224,8 +224,10 @@ def handle(s,t):
         if not ns or len(list(masks(ns)))>12:
             return "Залиши хоча б один номер. За один запуск доступно до 12 запитів до МВС.",EDIT
         s["numbers"]=ns
-    if old!=(s["kind"],s["numbers"]):
+    if old[0]!=s["kind"]:
         s.update(seen=[],error=False)
+    elif old[1]!=s["numbers"]:
+        s["seen"]=[k for k in s["seen"] if k.split()[1] in s["numbers"]]
     s["mode"]=""
     return info(s),MAIN
 
@@ -237,33 +239,29 @@ def api(method,**data):
     if not out["ok"]: raise RuntimeError("Telegram")
     return out["result"]
 
-def send(uid,text,keys=MAIN):
-    api("sendMessage",chat_id=uid,text=text,reply_markup=dict(
+def send(uid,text,keys=MAIN,*,notify=False):
+    api("sendMessage",chat_id=uid,text=text,disable_notification=not notify,reply_markup=dict(
         keyboard=keys,resize_keyboard=True,is_persistent=True),
         link_preview_options={"is_disabled":True})
 
 def check(s,lookup=search):
     if not (s["on"] or s["once"]): return True
-    manual=s["once"]
     s["once"]=False
     try:
         hits=lookup(s["numbers"],s["kind"])
     except Exception as e:
         reason=str(e) if isinstance(e,(SiteIssue,Incomplete)) else type(e).__name__
         print("MVS:",reason,flush=True)
-        if manual or not s["error"]:
-            send(s["owner"],"⚠️ Не отримав повної відповіді МВС. "+reason+" Попередні результати збережено.\n"+URL)
         s["error"]=True
         return False
     lines=[]
     for k,v in hits.items():
-        if manual or k not in s["seen"]:
+        if k not in s["seen"]:
             c=v["center"]
             lines.append(f'{v["plate"]} • {v["price"]}\nТСЦ {c} {CITIES.get(c,"")}')
-    if lines or manual or s["error"]:
-        if not lines: lines=["Нових збігів немає." if hits else "Збігів немає."]
+    if lines:
         for i in range(0,len(lines),30):
-            send(s["owner"],stamp()+" • "+s["kind"]+"\n"+"\n".join(lines[i:i+30])+"\n"+URL)
+            send(s["owner"],"🚗 Нові вільні номери • "+stamp()+" • "+s["kind"]+"\n"+"\n".join(lines[i:i+30])+"\n"+URL,notify=True)
     s.update(seen=sorted(hits),error=False)
     return True
 
@@ -287,7 +285,9 @@ def run():
             s=initial(uid)
             send(uid,"✅ Чат підключено. Натисни ▶️ Увімкнути.\n"+info(s))
         elif uid==s["owner"] and msg["message_id"]>s["last"]:
-            send(uid,*handle(s,t))
+            reply=handle(s,t)
+            if t not in (CHECK,"/check"):
+                send(uid,*reply)
         else: continue
         s["last"]=msg["message_id"]
     ok=True
