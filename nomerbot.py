@@ -11,7 +11,13 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 URL = "https://solutions.mvs.gov.ua/check-leisure-license-plates"
-TARGETS = "0100 0200 0300 0400 0500 0700 0800 0900".split()
+TARGETS = """0100 0200 0300 0500 0700 0800
+0101 0202 0303 0505 0707 0808
+1010 2020 3030 5050 7070 8080
+0110 0220 0330 0550 0770 0880
+1001 2002 3003 5005 7007 8008""".split()
+PRESET = frozenset(TARGETS)
+GROUPS = ("0·0·","·0·0","0··0","·00·")
 ALL = "Усі ТСЦ МВС області"
 AUTO = "Легкові й вантажні"
 REGION = "Закарпатська"
@@ -144,6 +150,11 @@ def form(page, mask, kind, url=URL, timeout=120000):
 
 def masks(numbers):
     left=set(numbers)
+    for mask in GROUPS:
+        group={n for n in left if re.fullmatch(mask.replace("·","[0-9]"),n)}
+        if len(group)>=2:
+            yield mask
+            left-=group
     while left:
         first=min(left)
         choices=[first[:i]+"·"+first[i+1:] for i in range(4)]
@@ -151,6 +162,20 @@ def masks(numbers):
         i=max(range(4),key=lambda i:len(groups[i]))
         yield choices[i] if len(groups[i])>1 else first
         left-=groups[i]
+
+def filter_hits(hits,numbers,kind):
+    wanted=set(numbers)
+    result={}
+    for key,hit in hits.items():
+        digits=hit["plate"].split()[1]
+        if digits not in wanted:
+            continue
+        if digits in PRESET and kind==AUTO:
+            price="".join(hit["price"].split()).replace(",",".")
+            if not re.fullmatch(r"4800(?:[.]0{1,2})?₴",price):
+                continue
+        result[key]=hit
+    return result
 
 def search(numbers,kind):
     from playwright.sync_api import sync_playwright
@@ -160,9 +185,10 @@ def search(numbers,kind):
         try:
             page=browser.new_page(locale="uk-UA",viewport={"width":1440,"height":960})
             for i,mask in enumerate(masks(numbers)):
+                if i: page.goto("about:blank")
                 if i: time.sleep(2)
                 hits=form(page,mask,kind)
-                out.update({k:v for k,v in hits.items() if v["plate"].split()[1] in numbers})
+                out.update(filter_hits(hits,numbers,kind))
         finally:
             browser.close()
     return out
@@ -180,13 +206,21 @@ EDIT=[[ADD,DEL],[SET,DEFAULT],[BACK]]
 CATS=[TYPES[i:i+2] for i in range(0,len(TYPES),2)]+[[BACK]]
 FILE=Path("settings.enc")
 
+def migrate(s):
+    if s and not s.get("preset_4800_v6"):
+        s.update(numbers=TARGETS.copy(),kind=AUTO,on=True,mode="",error=False,preset_4800_v6=True)
+        s["seen"]=[key for key in s["seen"] if key.split()[1] in PRESET]
+    return s
+
 def initial(owner):
-    return dict(owner=owner, on=False, numbers=TARGETS.copy(), kind=TYPES[0],
+    return dict(owner=owner, preset_4800_v6=True, on=False, numbers=TARGETS.copy(), kind=TYPES[0],
                 mode="", seen=[], error=False, once=False, last=-1)
 
 def info(s):
     return ("🟢 Пошук увімкнено" if s["on"] else "⏸ Пошук на паузі")+(
-        "\nЗакарпатська область • усі ТСЦ\n"+s["kind"]+"\n"+"  ".join(s["numbers"])+
+        "\nЗакарпатська область • усі ТСЦ\n"+s["kind"]+"\nКомбінацій у списку — "+str(len(s["numbers"]))+"\n"+
+        ("Для номерів із набору 30 діє ціна 4 800 грн.\n" if s["kind"]==AUTO and PRESET.intersection(s["numbers"]) else "")+
+        "\n".join(" ".join(s["numbers"][i:i+6]) for i in range(0,len(s["numbers"]),6))+
         "\nПеревірка за розкладом • приблизно кожні 15 хв. Сповіщення лише про нові номери."+
         ("\n⚠️ Остання спроба перевірки не вдалася." if s["error"] else ""))
 
@@ -250,7 +284,7 @@ def check(s,lookup=search):
     state="🟢 Автопошук увімкнено" if s["on"] else "⏸ Автопошук на паузі"
     s["once"]=False
     try:
-        hits=lookup(s["numbers"],s["kind"])
+        hits=filter_hits(lookup(s["numbers"],s["kind"]),s["numbers"],s["kind"])
     except Exception as e:
         reason=str(e) if isinstance(e,(SiteIssue,Incomplete)) else type(e).__name__
         print("MVS:",reason,flush=True)
@@ -276,7 +310,7 @@ def run():
     if not key: raise ValueError("token")
     cipher=Fernet(base64.urlsafe_b64encode(hashlib.sha256(("NomerBot-v1:"+key).encode()).digest()))
     old=cipher.decrypt(FILE.read_bytes()) if FILE.exists() else b""
-    s=json.loads(old) if old else None
+    s=migrate(json.loads(old)) if old else None
     code=os.getenv("PAIR_CODE","").strip()
     if not s and not re.fullmatch("[a-zA-Z0-9]{16,64}",code):
         sys.exit("Set PAIR_CODE (16-64 letters and digits) in Actions secrets.")
