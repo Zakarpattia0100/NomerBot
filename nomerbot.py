@@ -63,41 +63,74 @@ def parse_page(raw, start=1, mask="0·00", kind=AUTO):
         hits[plate+"@"+center] = {"plate":plate, "center":center, "price":cost.strip()+" ₴"}
     return hits, last, total
 
-def form(page, mask, kind, url=URL, timeout=35000):
-    page.set_default_timeout(min(timeout,25000))
-    page.goto(url, wait_until="domcontentloaded",timeout=timeout)
-    page.locator("#regionId").select_option(label=REGION)
-    page.locator("#tscId:enabled").wait_for()
-    pattern = re.compile("^"+"\u00ad?".join(map(re.escape,kind))+"$")
-    page.get_by_text(pattern).filter(visible=True).first.click()
-    boxes = [page.get_by_role("textbox", name=f"Цифра {i} з 4") for i in range(1,5)]
-    for i,d in enumerate(mask):
-        if d!="·": boxes[i].fill(d)
-    page.locator("#lp-submit-btn:enabled").wait_for()
-    require([b.input_value() for b in boxes] == [d.replace("·","") for d in mask]
-            and page.get_by_role("radio", name=pattern).is_checked()
-            and clean(page.locator("#regionId option:checked").text_content()) == REGION
-            and clean(page.locator("#tscId option:checked").text_content()) == ALL,
-            "Неправильні параметри пошуку.")
-    page.locator("#lp-submit-btn").click()
-    # Чекаємо на відповідь самої сторінки. З елементами верифікації не взаємодіємо.
-    deadline = time.monotonic()+timeout/1000
-    hits, start, expected = {}, 1, None
-    while time.monotonic() < deadline:
-        raw = page.locator("body").inner_text()
-        try:
-            part, last, total = parse_page(raw, start, mask, kind)
-        except Incomplete:
-            page.wait_for_timeout(500)
-            continue
-        require(expected in (None,total), "Кількість результатів змінилася.")
-        hits.update(part)
-        if last == total:
-            return hits
-        expected, start = total, last+1
-        page.get_by_text("›",exact=True).filter(visible=True).first.click()
-    raise Incomplete("Немає повної відповіді МВС. Перевір сайт вручну.")
+class SiteIssue(Exception):
+    pass
 
+def form(page, mask, kind, url=URL, timeout=120000):
+    from playwright.sync_api import TimeoutError as BrowserTimeout
+    began=time.monotonic()
+    stage="відкриття сайту"
+    def step(label):
+        nonlocal stage
+        stage=label
+        print(f"MVS +{time.monotonic()-began:.1f}s: {stage}",flush=True)
+    page.set_default_timeout(timeout)
+    try:
+        step("відкриття сайту")
+        response=page.goto(url,wait_until="domcontentloaded",timeout=timeout)
+        if response and response.status>=400:
+            raise SiteIssue(f"Сайт МВС повернув HTTP {response.status}")
+        step("вибір області")
+        page.locator("#regionId").select_option(label=REGION)
+        step("завантаження сервісних центрів")
+        page.locator("#tscId:enabled").wait_for()
+        step("вибір типу транспорту")
+        pattern=re.compile("^"+"\u00ad?".join(map(re.escape,kind))+"$")
+        radio=page.get_by_role("radio",name=pattern)
+        if not radio.is_checked():
+            page.get_by_text(pattern).filter(visible=True).first.click()
+        boxes=[page.get_by_role("textbox",name=f"Цифра {i} з 4") for i in range(1,5)]
+        step("заповнення цифр")
+        for box,d in zip(boxes,mask):
+            if d!="·": box.fill(d)
+        step("готовність кнопки пошуку")
+        page.locator("#lp-submit-btn:enabled").wait_for()
+        require([b.input_value() for b in boxes]==[d.replace("·","") for d in mask]
+                and radio.is_checked()
+                and clean(page.locator("#regionId option:checked").text_content())==REGION
+                and clean(page.locator("#tscId option:checked").text_content())==ALL,
+                "Форма не підтвердила параметри пошуку.")
+        step("натискання кнопки пошуку")
+        page.locator("#lp-submit-btn").click()
+        step("очікування відповіді МВС")
+        deadline=time.monotonic()+timeout/1000
+        hits,start,expected={},1,None
+        reason="Відповідь не надійшла."
+        while time.monotonic()<deadline:
+            raw=page.locator("body").inner_text()
+            try:
+                part,last,total=parse_page(raw,start,mask,kind)
+            except Incomplete as e:
+                reason=("Сайт ще виконує перевірку." if "Перевірка…" in raw else str(e))
+                page.wait_for_timeout(500)
+                continue
+            require(expected in (None,total),"Кількість результатів змінилася.")
+            hits.update(part)
+            if last==total:
+                step("отримано повну відповідь")
+                return hits
+            expected,start=total,last+1
+            step("перехід на наступну сторінку")
+            page.get_by_text("›",exact=True).filter(visible=True).first.click()
+            step("читання наступної сторінки")
+        raise SiteIssue(f"{stage} — минуло {timeout//1000} с. {reason}")
+    except BrowserTimeout:
+        raise SiteIssue(f"{stage} — перевищено час очікування ({timeout//1000} с).") from None
+    except (SiteIssue,Incomplete):
+        raise
+    except Exception as exc:
+        code=re.search(r"net::ERR_[A-Z_]+",str(exc))
+        raise SiteIssue(stage+" — "+(code[0] if code else type(exc).__name__)) from None
 
 def masks(numbers):
     left=set(numbers)
@@ -206,9 +239,10 @@ def check(s,lookup=search):
     try:
         hits=lookup(s["numbers"],s["kind"])
     except Exception as e:
-        print("MVS:",type(e).__name__)
+        reason=str(e) if isinstance(e,(SiteIssue,Incomplete)) else type(e).__name__
+        print("MVS:",reason,flush=True)
         if manual or not s["error"]:
-            send(s["owner"],"⚠️ Не отримав повної відповіді МВС. Попередні результати збережено.\n"+URL)
+            send(s["owner"],"⚠️ Не отримав повної відповіді МВС. "+reason+" Попередні результати збережено.\n"+URL)
         s["error"]=True
         return False
     lines=[]
