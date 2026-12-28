@@ -85,10 +85,20 @@ def form(page, mask, kind, url=URL, timeout=120000):
         step("завантаження сервісних центрів")
         page.locator("#tscId:enabled").wait_for()
         step("вибір типу транспорту")
-        pattern=re.compile("^"+"\u00ad?".join(map(re.escape,kind))+"$")
-        radio=page.get_by_role("radio",name=pattern)
-        if not radio.is_checked():
-            page.get_by_text(pattern).filter(visible=True).first.click()
+        values={"Легкові й вантажні":"light_car_and_truck","Електромобілі":"electric_car",
+                "Мотоцикли":"motorbike","Мопеди":"moped","Електромотоцикли":"electric_motorcycle",
+                "Електромопеди":"electric_moped","Причепи":"prichip","Усі типи":"all"}
+        require(kind in values,"Невідома категорія транспорту.")
+        field=f'input[name="vehicleType"][value="{values[kind]}"]'
+        radio=page.locator(field)
+        label=page.locator(f"label:has({field})")
+        label.wait_for(state="visible",timeout=15000)
+        require(clean(label.inner_text())==kind,"МВС змінило підпис категорії.")
+        if not radio.is_checked(timeout=5000):
+            step("натискання категорії транспорту")
+            label.click(timeout=10000)
+        step("підтвердження типу транспорту")
+        page.locator(field+":checked").wait_for(state="attached",timeout=5000)
         boxes=[page.get_by_role("textbox",name=f"Цифра {i} з 4") for i in range(1,5)]
         step("заповнення цифр")
         for box,d in zip(boxes,mask):
@@ -125,7 +135,7 @@ def form(page, mask, kind, url=URL, timeout=120000):
             step("читання наступної сторінки")
         raise SiteIssue(f"{stage} — минуло {timeout//1000} с. {reason}")
     except BrowserTimeout:
-        raise SiteIssue(f"{stage} — перевищено час очікування ({timeout//1000} с).") from None
+        raise SiteIssue(f"{stage} — перевищено час очікування. Від початку запиту {time.monotonic()-began:.0f} с.") from None
     except (SiteIssue,Incomplete):
         raise
     except Exception as exc:
