@@ -246,22 +246,28 @@ def send(uid,text,keys=MAIN,*,notify=False):
 
 def check(s,lookup=search):
     if not (s["on"] or s["once"]): return True
+    manual=s["once"]
+    state="🟢 Автопошук увімкнено" if s["on"] else "⏸ Автопошук на паузі"
     s["once"]=False
     try:
         hits=lookup(s["numbers"],s["kind"])
     except Exception as e:
         reason=str(e) if isinstance(e,(SiteIssue,Incomplete)) else type(e).__name__
         print("MVS:",reason,flush=True)
+        if manual:
+            send(s["owner"],f"⚠️ Перевірка не вдалася • {stamp()}\n{reason}\nНаявність номерів невідома.\n{state}")
         s["error"]=True
         return False
     lines=[]
     for k,v in hits.items():
-        if k not in s["seen"]:
+        if manual or k not in s["seen"]:
             c=v["center"]
             lines.append(f'{v["plate"]} • {v["price"]}\nТСЦ {c} {CITIES.get(c,"")}')
-    if lines:
-        for i in range(0,len(lines),30):
-            send(s["owner"],"🚗 Нові вільні номери • "+stamp()+" • "+s["kind"]+"\n"+"\n".join(lines[i:i+30])+"\n"+URL,notify=True)
+    if manual and not lines:
+        send(s["owner"],f"🔎 Перевірено • {stamp()}\nЗакарпатська область • {s['kind']}\nЗбігів немає.\n{state}")
+    title="🔎 Результат перевірки" if manual else "🚗 Нові вільні номери"
+    for i in range(0,len(lines),30):
+        send(s["owner"],title+" • "+stamp()+" • "+s["kind"]+"\n"+"\n".join(lines[i:i+30])+"\n"+state+"\n"+URL,notify=any(k not in s["seen"] for k in hits))
     s.update(seen=sorted(hits),error=False)
     return True
 
